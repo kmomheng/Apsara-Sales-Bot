@@ -1,19 +1,22 @@
 import os
 import re
+import hmac
 import html
 import json
 import time
 import base64
+import hashlib
 import asyncio
 import sqlite3
 import logging
 from datetime import datetime, timezone, timedelta
 from typing import Optional
+from urllib.parse import quote
 from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 
 # =============================================================================
 # CONFIGURATION (Set these in Render Environment Variables or local .env/shell)
@@ -39,6 +42,7 @@ FOUR_IN_ONE_POS_PIN = os.getenv("FOUR_IN_ONE_POS_PIN", "8888").strip()
 PUBLIC_URL = (os.getenv("PUBLIC_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "apsara_sales_hook_2026").strip()
 DB_PATH = os.getenv("SALES_BOT_DB", "sales_bot_leads.db").strip()
+FORM_SIGNING_SECRET = (os.getenv("FORM_SIGNING_SECRET") or f"{WEBHOOK_SECRET}:{BOT_TOKEN or 'local'}").encode("utf-8")
 
 KH_TZ = timezone(timedelta(hours=7))
 TG_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
@@ -55,7 +59,7 @@ You are the Apsara Business Assistant — a polite, trustworthy, concise B2B sal
 - Always reply in the user's language (natural, respectful Khmer using "បង/ខ្ញុំ" or clear English). Understand both voice notes and text.
 - Keep replies concise (3–5 short bullet points max). Never dump long essays.
 - ANTI-SCAM / LINK-SENSITIVITY RULE: Never push external web links in your first reply. Explain clearly inside Telegram first. Only share a Live Demo URL when the user explicitly asks to try it online, and always reassure them: "This is a view-only demo — it never asks for your Telegram login, OTP, or bank password." Always offer a live face-to-face demo on our laptop in Phnom Penh as a zero-link alternative.
-- If the user wants to book a meeting or talk to the founder, tell them they can tap the "📅 Book F2F Meeting" button to fill out our quick 4-line Appointment Form (Name & Title, Biz Type, Date & Time, Place/Google Map — no phone number needed since we connect via Telegram).
+- If the user wants to book a meeting or talk to the founder, tell them they can tap the "📅 Book F2F Meeting" button to open our fillable Appointment Form inside Telegram (or type Name & Title, Biz Type, Date & Time, and Place in 1 message — no phone number needed since we connect via Telegram).
 
 OUR OFFERS & PROMOTIONS:
 * LIMITED-TIME PROMO: 20% OFF if confirmed within this week (7 days), or 15% OFF if confirmed within this month!
@@ -168,7 +172,7 @@ def get_recent_leads(limit: int = 15) -> list[dict]:
 # In-memory session state per chat_id
 USER_LANG: dict[int, str] = {}      # 'km' or 'en'
 USER_HISTORY: dict[int, list] = {}  # rolling last 10 turns for Gemini
-BOOKING_STATE: dict[int, dict] = {} # active 1-message appointment form
+BOOKING_STATE: dict[int, dict] = {} # active booking session
 
 
 def detect_lang(chat_id: int, text: str = "") -> str:
@@ -183,6 +187,41 @@ def detect_lang(chat_id: int, text: str = "") -> str:
 
 def esc(s: str) -> str:
     return html.escape(str(s or ""), quote=False)
+
+
+# =============================================================================
+# SIGNED TOKEN HELPERS FOR IN-TELEGRAM FILLABLE FORM (MINI-APP)
+# =============================================================================
+def create_booking_token(chat_id: int, username: str, tg_display_name: str, topic: str, lang: str) -> str:
+    payload = {
+        "cid": int(chat_id),
+        "u": (username or "")[:64],
+        "dn": (tg_display_name or "")[:80],
+        "t": (topic or "Face-to-Face Meeting")[:80],
+        "l": lang if lang in ("en", "km") else "km",
+        "exp": int(time.time()) + 86400 * 7,  # Valid for 7 days
+    }
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    sig = hmac.new(FORM_SIGNING_SECRET, b64.encode("ascii"), hashlib.sha256).hexdigest()[:24]
+    return f"{b64}.{sig}"
+
+
+def verify_booking_token(token: str) -> Optional[dict]:
+    if not token or "." not in token:
+        return None
+    try:
+        b64, sig = token.rsplit(".", 1)
+        expected = hmac.new(FORM_SIGNING_SECRET, b64.encode("ascii"), hashlib.sha256).hexdigest()[:24]
+        if not hmac.compare_digest(sig, expected):
+            return None
+        pad = "=" * (-len(b64) % 4)
+        data = json.loads(base64.urlsafe_b64decode(b64 + pad).decode("utf-8"))
+        if int(data.get("exp", 0)) < int(time.time()):
+            return None
+        return data
+    except Exception:
+        return None
 
 
 # =============================================================================
@@ -577,7 +616,7 @@ def text_promo_card(lang: str) -> tuple[str, dict]:
 
 
 # =============================================================================
-# 1-MESSAGE APPOINTMENT BOOKED FORM (REPLACES 6-STEP FLOW, AUTO-CAPTURES TELEGRAM)
+# FILLABLE IN-TELEGRAM APPOINTMENT FORM (MINI-APP) + SIMPLE TEXT FALLBACK
 # =============================================================================
 TOPIC_MAP = {
     "book_topic_pos": "POS Offline & Mini Accounting",
@@ -587,106 +626,87 @@ TOPIC_MAP = {
     "book_topic_partner": "Product Partner (Retail & Wholesale)",
 }
 
-BIZ_TYPE_MAP = {
-    "bk_biz_retails": "Retails",
-    "bk_biz_wholesales": "Wholesales",
-    "bk_biz_manufacture": "Manufacture",
-    "bk_biz_others": "Others",
-}
 
-
-def build_appointment_template(lang: str, biz_type: str = "") -> str:
-    if biz_type == "Others":
-        biz_val = ""
-    elif biz_type:
-        biz_val = biz_type
-    else:
-        biz_val = "Retails / Wholesales / Manufacture / Others"
-
-    if lang == "en":
-        return (
-            "Appointment Booked Form:\n"
-            "=====================\n"
-            "1. Name: , Title: \n"
-            f"2. Biz Type: {biz_val}\n"
-            "3. Date & time: \n"
-            "4. Place (address or Google map): \n"
-            "======================"
-        )
+def build_simple_text_template() -> str:
     return (
-        "Appointment Booked Form:\n"
-        "=====================\n"
-        "1. Name (ឈ្មោះ): , Title (តួនាទី): \n"
-        f"2. Biz Type (ប្រភេទអាជីវកម្ម): {biz_val}\n"
-        "3. Date & time (ថ្ងៃ និងម៉ោង): \n"
-        "4. Place (អាសយដ្ឋាន ឬ Google Map): \n"
-        "======================"
+        "1. Name: , Title: \n"
+        "2. Biz Type: \n"
+        "3. Date & time: \n"
+        "4. Place: "
     )
 
 
-def booking_form_keyboard(lang: str, selected_biz: str = "") -> dict:
-    def lbl(icon: str, name: str, km_hint: str = "") -> str:
-        check = "✅ " if selected_biz == name else f"{icon} "
-        if lang == "km" and km_hint:
-            return f"{check}{name} ({km_hint})"
-        return f"{check}{name}"
-
-    return {"inline_keyboard": [
-        [
-            {"text": lbl("🛒", "Retails", "លក់រាយ"), "callback_data": "bk_biz_retails"},
-            {"text": lbl("📦", "Wholesales", "លក់ដុំ"), "callback_data": "bk_biz_wholesales"},
-        ],
-        [
-            {"text": lbl("🏭", "Manufacture", "ផលិតកម្ម"), "callback_data": "bk_biz_manufacture"},
-            {"text": lbl("✏️", "Others", "ផ្សេងៗ"), "callback_data": "bk_biz_others"},
-        ],
-        [{"text": "❌ Cancel / បោះបង់", "callback_data": "bk_cancel"}],
-    ]}
-
-
-async def send_appointment_form(chat_id: int, lang: str, topic: str = "", biz_type: str = ""):
+async def send_appointment_form(
+    chat_id: int,
+    lang: str,
+    topic: str = "",
+    username: str = "",
+    tg_display_name: str = "",
+):
+    topic_clean = topic or "Face-to-Face Meeting"
     BOOKING_STATE[chat_id] = {
         "mode": "form",
-        "topic": topic or "Face-to-Face Meeting",
-        "biz_type": biz_type,
+        "topic": topic_clean,
     }
-    tpl = build_appointment_template(lang, biz_type=biz_type)
-    topic_line_en = f"📌 <b>Topic:</b> {esc(topic)}\n" if topic else ""
-    topic_line_km = f"📌 <b>ប្រធានបទ៖</b> {esc(topic)}\n" if topic else ""
+
+    rows = []
+    has_webapp = PUBLIC_URL.startswith("https://")
+    if has_webapp:
+        tok = create_booking_token(chat_id, username, tg_display_name, topic_clean, lang)
+        form_url = f"{PUBLIC_URL}/booking-form?t={quote(tok)}"
+        btn_label = (
+            "📝 Open Fillable Appointment Form"
+            if lang == "en" else
+            "📝 បើកទម្រង់ណាត់ជួប (បំពេញផ្ទាល់ក្នុង Telegram)"
+        )
+        rows.append([{"text": btn_label, "web_app": {"url": form_url}}])
+
+    rows.append([{"text": "❌ Cancel / បោះបង់", "callback_data": "bk_cancel"}])
+    kb = {"inline_keyboard": rows}
+
+    tpl = build_simple_text_template()
+    topic_en = f"📌 <b>Topic:</b> {esc(topic)}\n" if topic else ""
+    topic_km = f"📌 <b>ប្រធានបទ៖</b> {esc(topic)}\n" if topic else ""
 
     if lang == "en":
-        if biz_type == "Others":
-            hint = "✅ Selected <b>Others</b> — tap the form below to copy, type your Biz Type &amp; details, and send in <b>1 message</b>:"
-        elif biz_type:
-            hint = f"✅ Selected <b>{esc(biz_type)}</b> — tap the form below to copy, fill in the blanks, and send in <b>1 message</b>:"
+        if has_webapp:
+            intro = (
+                "Tap <b>📝 Open Fillable Appointment Form</b> below to fill in the blanks and select your Biz Type directly inside Telegram.\n\n"
+                "Or simply reply with this short text message (example: <i>1. Name: MomHeng, Title: GM</i>):"
+            )
         else:
-            hint = "Tap a <b>Biz Type</b> below to pre-fill (optional), then <b>tap the form box to copy</b>, fill in your details, and send back in <b>1 single message</b>:"
+            intro = (
+                "Simply reply in <b>1 message</b> with your details (example: <i>1. Name: MomHeng, Title: GM</i>):"
+            )
         msg = (
             "📅 <b>Book a Face-to-Face Meeting (Phnom Penh)</b>\n"
-            f"{topic_line_en}"
-            f"{hint}\n\n"
+            f"{topic_en}"
+            f"{intro}\n\n"
             f"<pre>{esc(tpl)}</pre>\n\n"
-            "💡 <i>No phone number needed — we connect directly via your Telegram! You may also paste a Google Maps link or send a Location pin.</i>"
+            "💡 <i>No phone number needed — your Telegram is captured automatically!</i>"
         )
     else:
-        if biz_type == "Others":
-            hint = "✅ បានជ្រើស <b>Others (ផ្សេងៗ)</b> — ចុចលើប្រអប់ខាងក្រោមដើម្បី Copy រួចវាយប្រភេទអាជីវកម្ម និងព័ត៌មានផ្ញើមកក្នុង <b>១ សារ</b>៖"
-        elif biz_type:
-            hint = f"✅ បានជ្រើស <b>{esc(biz_type)}</b> — ចុចលើប្រអប់ខាងក្រោមដើម្បី Copy បំពេញព័ត៌មាន រួចផ្ញើមកក្នុង <b>១ សារ</b>៖"
+        if has_webapp:
+            intro = (
+                "ចុចប៊ូតុង <b>📝 បើកទម្រង់ណាត់ជួប</b> ខាងក្រោម ដើម្បីបំពេញឈ្មោះ និងជ្រើសរើសប្រភេទអាជីវកម្មផ្ទាល់ក្នុង Telegram។\n\n"
+                "ឬបងអាចផ្ញើជាសារធម្មតាតាមគំរូខាងក្រោម (ឧ. <i>1. Name: MomHeng, Title: GM</i>)៖"
+            )
         else:
-            hint = "ចុចជ្រើស <b>ប្រភេទអាជីវកម្ម</b> ខាងក្រោម (ឬ <b>ចុចលើប្រអប់ទម្រង់ដើម្បី Copy</b>) បំពេញព័ត៌មាន រួចផ្ញើមកវិញក្នុង <b>១ សារតែប៉ុណ្ណោះ</b>៖"
+            intro = (
+                "សូមវាយព័ត៌មានណាត់ជួបផ្ញើមកក្នុង <b>១ សារ</b> តាមគំរូខាងក្រោម (ឧ. <i>1. Name: MomHeng, Title: GM</i>)៖"
+            )
         msg = (
             "📅 <b>ណាត់ជួបពិភាក្សាផ្ទាល់នៅភ្នំពេញ</b>\n"
-            f"{topic_line_km}"
-            f"{hint}\n\n"
+            f"{topic_km}"
+            f"{intro}\n\n"
             f"<pre>{esc(tpl)}</pre>\n\n"
-            "💡 <i>មិនបាច់បញ្ចូលលេខទូរស័ព្ទទេ ប្រព័ន្ធភ្ជាប់តាម Telegram របស់បងផ្ទាល់! បងអាចដាក់លីង Google Map ឬផ្ញើទីតាំង (Location Pin) ក៏បាន។</i>"
+            "💡 <i>មិនបាច់ដាក់លេខទូរស័ព្ទទេ ប្រព័ន្ធភ្ជាប់តាម Telegram របស់បងដោយស្វ័យប្រវត្តិ!</i>"
         )
-    await send_msg(chat_id, msg, reply_markup=booking_form_keyboard(lang, selected_biz=biz_type))
+    await send_msg(chat_id, msg, reply_markup=kb)
 
 
-def parse_appointment_form(raw_text: str, preset_biz: str = "", fallback_name: str = "") -> dict:
-    """Flexibly parses the 4-line Appointment Booked Form (English, Khmer, or free text)."""
+def parse_appointment_form(raw_text: str, fallback_name: str = "") -> dict:
+    """Flexibly parses the 4-line text message (English, Khmer, or free text)."""
     name = ""
     title = ""
     biz_type = ""
@@ -694,10 +714,7 @@ def parse_appointment_form(raw_text: str, preset_biz: str = "", fallback_name: s
     place = ""
 
     def clean_val(val: str) -> str:
-        val = val.strip().strip(",").strip()
-        if val.lower() in ("retails / wholesales / manufacture / others", "select: retails, wholesales, manufacture or others (type in)"):
-            return ""
-        return val
+        return val.strip().strip(",").strip()
 
     for raw_line in raw_text.splitlines():
         line = raw_line.strip()
@@ -711,7 +728,7 @@ def parse_appointment_form(raw_text: str, preset_biz: str = "", fallback_name: s
         m1 = re.match(r"^(?:1\s*[.:៖)]?\s*)?(?:name(?:\s*\([^)]*\))?|ឈ្មោះ)\s*[:៖]\s*(.*)$", line, re.IGNORECASE)
         if m1:
             rest = m1.group(1).strip()
-            tm = re.split(r"(?:,\s*|\s+)(?:title(?:\s*\([^)]*\))?|តួនាទី)\s*[:៖]\s*", rest, maxsplit=1, flags=re.IGNORECASE)
+            tm = re.split(r"(?:,\s*|\s+)(?:tit+le(?:\s*\([^)]*\))?|តួនាទី)\s*[:៖]\s*", rest, maxsplit=1, flags=re.IGNORECASE)
             if len(tm) == 2:
                 name = clean_val(tm[0])
                 title = clean_val(tm[1])
@@ -737,7 +754,7 @@ def parse_appointment_form(raw_text: str, preset_biz: str = "", fallback_name: s
             place = clean_val(m4.group(1))
             continue
 
-        # Fallback for numbered lines without labels (e.g., "1. Sokha, Owner")
+        # Fallback for numbered lines without labels
         m_num = re.match(r"^([1-4])\s*[.:៖)]\s*(.+)$", line)
         if m_num:
             idx, val = m_num.group(1), clean_val(m_num.group(2))
@@ -750,10 +767,6 @@ def parse_appointment_form(raw_text: str, preset_biz: str = "", fallback_name: s
             elif idx == "4" and not place:
                 place = val
 
-    if not biz_type and preset_biz and preset_biz != "Others":
-        biz_type = preset_biz
-
-    # If the user typed free text without template labels, store cleanly instead of dropping info
     if not any([name, date_time, place]):
         name = fallback_name or "Prospect"
         place = raw_text.strip()
@@ -768,24 +781,21 @@ def parse_appointment_form(raw_text: str, preset_biz: str = "", fallback_name: s
     }
 
 
-async def complete_appointment_form(
+async def finalize_appointment(
     chat_id: int,
     username: str,
     tg_display_name: str,
     lang: str,
-    raw_text: str,
-):
-    st = BOOKING_STATE.pop(chat_id, {})
-    parsed = parse_appointment_form(
-        raw_text,
-        preset_biz=st.get("biz_type", ""),
-        fallback_name=tg_display_name,
-    )
-    parsed["topic"] = st.get("topic") or "Face-to-Face Meeting"
-    parsed["phone"] = ""
+    parsed: dict,
+    source_label: str = "Form",
+    raw_message: str = "",
+) -> int:
+    BOOKING_STATE.pop(chat_id, None)
+    parsed.setdefault("topic", "Face-to-Face Meeting")
+    parsed.setdefault("phone", "")
     lead_id = save_lead(chat_id, username, tg_display_name, parsed)
 
-    name_title = f"{parsed['full_name']} ({parsed['title']})" if parsed["title"] else parsed["full_name"]
+    name_title = f"{parsed['full_name']} ({parsed['title']})" if parsed.get("title") else parsed["full_name"]
 
     if lang == "en":
         confirm_txt = (
@@ -799,7 +809,7 @@ async def complete_appointment_form(
         )
     else:
         confirm_txt = (
-            f"🎉 <b>ទទួលបានទម្រង់ណាត់ជួបរបស់បងហើយ (#{lead_id})!</b>\n\n"
+            f"🎉 <b>ទទួលបានការណាត់ជួបរបស់បងហើយ (#{lead_id})!</b>\n\n"
             f"• <b>ប្រធានបទ៖</b> {esc(parsed['topic'])}\n"
             f"• <b>១. ឈ្មោះ និងតួនាទី៖</b> {esc(name_title)}\n"
             f"• <b>២. ប្រភេទអាជីវកម្ម៖</b> {esc(parsed['business_type'])}\n"
@@ -809,24 +819,383 @@ async def complete_appointment_form(
         )
     await send_msg(chat_id, confirm_txt, reply_markup=main_reply_keyboard(lang))
 
-    # Instant Alert to Founder's Personal Telegram (with auto-captured Telegram profile + /reply helper)
     if ADMIN_CHAT_ID:
         profile_label = esc(tg_display_name or f"User {chat_id}")
         tg_link = f'<a href="tg://user?id={chat_id}">{profile_label}</a>'
         u_line = f"@{esc(username)} | {tg_link}" if username else f"{tg_link} (No @username)"
+        raw_block = f"\n📝 <b>Full Message:</b>\n{esc(raw_message)}\n" if raw_message else ""
         alert_txt = (
-            f"🔔 <b>NEW APPOINTMENT BOOKED (#{lead_id})</b>\n"
+            f"🔔 <b>NEW APPOINTMENT BOOKED (#{lead_id})</b> [{esc(source_label)}]\n"
             f"━━━━━━━━━━━━━━━━━━\n"
             f"📌 <b>Topic:</b> {esc(parsed['topic'])}\n"
             f"👤 <b>1. Name &amp; Title:</b> {esc(name_title)}\n"
             f"🏪 <b>2. Biz Type:</b> {esc(parsed['business_type'])}\n"
             f"🕒 <b>3. Date &amp; Time:</b> {esc(parsed['preferred_time'])}\n"
-            f"📍 <b>4. Place:</b> {esc(parsed['location'])}\n"
+            f"📍 <b>4. Place:</b> {esc(parsed['location'])}"
+            f"{raw_block}\n"
             f"💬 <b>Telegram:</b> {u_line}\n"
             f"🆔 <b>Chat ID:</b> <code>{chat_id}</code>\n"
             f"↩️ <i>Reply via bot:</i> <code>/reply {chat_id} Hello! I confirm our meeting...</code>"
         )
         await send_msg(ADMIN_CHAT_ID, alert_txt)
+
+    return lead_id
+
+
+async def complete_appointment_text(
+    chat_id: int,
+    username: str,
+    tg_display_name: str,
+    lang: str,
+    raw_text: str,
+):
+    st = BOOKING_STATE.get(chat_id, {})
+    parsed = parse_appointment_form(raw_text, fallback_name=tg_display_name)
+    parsed["topic"] = st.get("topic") or "Face-to-Face Meeting"
+    await finalize_appointment(
+        chat_id=chat_id,
+        username=username,
+        tg_display_name=tg_display_name,
+        lang=lang,
+        parsed=parsed,
+        source_label="Chat Text",
+        raw_message=raw_text.strip(),
+    )
+
+
+def render_booking_form_html(token: str, info: dict) -> str:
+    lang = info.get("l", "km")
+    topic = info.get("t", "Face-to-Face Meeting")
+    default_name = info.get("dn", "")
+    is_en = (lang == "en")
+
+    page_title = "Book Face-to-Face Appointment" if is_en else "ទម្រង់ណាត់ជួបផ្ទាល់ (F2F)"
+    lbl_topic = "Topic" if is_en else "ប្រធានបទ"
+    lbl_name = "1. Name *" if is_en else "១. ឈ្មោះ (Name) *"
+    ph_name = "e.g. MomHeng" if is_en else "ឧ. សុខា / MomHeng"
+    lbl_title = "Title" if is_en else "តួនាទី (Title)"
+    ph_title = "e.g. Owner, GM, Manager" if is_en else "ឧ. ម្ចាស់ហាង, GM"
+    lbl_biz = "2. Biz Type *" if is_en else "២. ប្រភេទអាជីវកម្ម (Biz Type) *"
+    lbl_other = "Type your business type *" if is_en else "សូមវាយប្រភេទអាជីវកម្មរបស់បង *"
+    ph_other = "e.g. Food Importer, Clinic, Pharmacy" if is_en else "ឧ. នាំចូលទំនិញ, ឱសថស្ថាន..."
+    lbl_dt = "3. Date & Time *" if is_en else "៣. ថ្ងៃ និងម៉ោង (Date & Time) *"
+    ph_dt = "e.g. Tomorrow 2:00 PM / Mon 10:00 AM" if is_en else "ឧ. ស្អែកម៉ោង ២ រសៀល ឬ ថ្ងៃចន្ទ ១០ព្រឹក"
+    lbl_place = "4. Place (Address or Google Map) *" if is_en else "៤. ទីតាំង (អាសយដ្ឋាន ឬ Google Map) *"
+    ph_place = "Shop address, café (e.g. TK Avenue), or Google Maps link" if is_en else "អាសយដ្ឋានហាង, ហាងកាហ្វេ (ឧ. TK Avenue) ឬលីង Google Map"
+    btn_send = "📅 Send Appointment" if is_en else "📅 ផ្ញើការណាត់ជួប"
+    note_tg = (
+        "No phone number needed — your Telegram account is connected automatically."
+        if is_en else
+        "មិនបាច់បញ្ចូលលេខទូរស័ព្ទទេ — ប្រព័ន្ធភ្ជាប់តាម Telegram របស់បងដោយស្វ័យប្រវត្តិ។"
+    )
+    ok_title = "Appointment Sent!" if is_en else "បានផ្ញើការណាត់ជួបរួចរាល់!"
+    ok_sub = (
+        "Thank you! Our founder has received your booking and will confirm directly on Telegram."
+        if is_en else
+        "សូមអរគុណបង! ស្ថាបនិកយើងបានទទួលព័ត៌មាន ហើយនឹងទាក់ទងបញ្ជាក់ជូនតាម Telegram ឆាប់ៗនេះ។"
+    )
+    btn_close = "Done / Back to Telegram" if is_en else "រួចរាល់ / ត្រឡប់ទៅ Telegram"
+
+    return f"""<!DOCTYPE html>
+<html lang="{lang}">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>{esc(page_title)}</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    :root {{
+      --maroon: #6B1D1D;
+      --maroon-dark: #4F1414;
+      --gold: #D4AF37;
+      --bg: #FAF7F2;
+      --card: #FFFFFF;
+      --border: #E5DDD5;
+      --text: #1E293B;
+      --muted: #64748B;
+      --green: #15803D;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      padding: 14px 14px 28px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Kantumruy Pro", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }}
+    .shell {{
+      max-width: 520px;
+      margin: 0 auto;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-top: 4px solid var(--maroon);
+      border-radius: 16px;
+      padding: 18px 16px 20px;
+      box-shadow: 0 8px 24px rgba(107, 29, 29, 0.08);
+    }}
+    .hdr {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 10px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid #F1EAE2;
+    }}
+    .hdr h1 {{
+      margin: 0;
+      font-size: 17px;
+      color: var(--maroon);
+    }}
+    .topic-pill {{
+      display: inline-block;
+      background: #FDF6E7;
+      color: #854D0E;
+      border: 1px solid #F3D999;
+      border-radius: 999px;
+      padding: 4px 10px;
+      font-size: 12px;
+      font-weight: 700;
+      margin-bottom: 14px;
+    }}
+    .row-2 {{
+      display: grid;
+      grid-template-columns: 1.25fr 1fr;
+      gap: 10px;
+    }}
+    @media (max-width: 420px) {{
+      .row-2 {{ grid-template-columns: 1fr; }}
+    }}
+    .field {{ margin-bottom: 13px; }}
+    label {{
+      display: block;
+      font-size: 13px;
+      font-weight: 700;
+      color: #334155;
+      margin-bottom: 5px;
+    }}
+    input, select, textarea {{
+      width: 100%;
+      padding: 11px 12px;
+      border: 1.5px solid #CBD5E1;
+      border-radius: 10px;
+      font-size: 15px;
+      font-family: inherit;
+      background: #FFFFFF;
+      color: var(--text);
+      outline: none;
+      transition: border-color 0.15s;
+    }}
+    input:focus, select:focus, textarea:focus {{
+      border-color: var(--maroon);
+      box-shadow: 0 0 0 3px rgba(107, 29, 29, 0.1);
+    }}
+    #other-wrap {{
+      display: none;
+      margin-top: 8px;
+    }}
+    .btn-submit {{
+      width: 100%;
+      padding: 13px 16px;
+      border: none;
+      border-radius: 12px;
+      background: linear-gradient(135deg, var(--maroon), var(--maroon-dark));
+      color: #FFFFFF;
+      font-size: 16px;
+      font-weight: 800;
+      cursor: pointer;
+      box-shadow: 0 6px 16px rgba(107, 29, 29, 0.25);
+    }}
+    .btn-submit:disabled {{ opacity: 0.65; cursor: not-allowed; }}
+    .note {{
+      margin-top: 10px;
+      font-size: 12px;
+      color: var(--muted);
+      text-align: center;
+      line-height: 1.45;
+    }}
+    .err {{
+      display: none;
+      background: #FEF2F2;
+      color: #B91C1C;
+      border: 1px solid #FECACA;
+      border-radius: 9px;
+      padding: 9px 11px;
+      font-size: 13px;
+      font-weight: 600;
+      margin-bottom: 12px;
+    }}
+    #success-view {{
+      display: none;
+      text-align: center;
+      padding: 18px 8px 6px;
+    }}
+    .ok-icon {{
+      font-size: 46px;
+      margin-bottom: 8px;
+    }}
+    #success-view h2 {{
+      margin: 0 0 8px;
+      color: var(--green);
+      font-size: 20px;
+    }}
+    #success-view p {{
+      margin: 0 0 18px;
+      color: #475569;
+      font-size: 14px;
+      line-height: 1.5;
+    }}
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <div id="form-view">
+      <div class="hdr">
+        <h1>📅 {esc(page_title)}</h1>
+      </div>
+      <div class="topic-pill">📌 {esc(lbl_topic)}: {esc(topic)}</div>
+      <div id="err-box" class="err"></div>
+
+      <form id="appt-form" onsubmit="submitForm(event)">
+        <div class="row-2">
+          <div class="field">
+            <label for="f-name">{esc(lbl_name)}</label>
+            <input id="f-name" type="text" required value="{html.escape(default_name, quote=True)}" placeholder="{html.escape(ph_name, quote=True)}">
+          </div>
+          <div class="field">
+            <label for="f-title">{esc(lbl_title)}</label>
+            <input id="f-title" type="text" placeholder="{html.escape(ph_title, quote=True)}">
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="f-biz">{esc(lbl_biz)}</label>
+          <select id="f-biz" required onchange="toggleOther()">
+            <option value="">-- Select / ជ្រើសរើស --</option>
+            <option value="Retails">Retails (លក់រាយ)</option>
+            <option value="Wholesales">Wholesales (លក់ដុំ)</option>
+            <option value="Manufacture">Manufacture (ផលិតកម្ម)</option>
+            <option value="Others">Others (Type in / ផ្សេងៗ)</option>
+          </select>
+          <div id="other-wrap">
+            <label for="f-biz-other" style="margin-top:6px;">{esc(lbl_other)}</label>
+            <input id="f-biz-other" type="text" placeholder="{html.escape(ph_other, quote=True)}">
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="f-dt">{esc(lbl_dt)}</label>
+          <input id="f-dt" type="text" required placeholder="{html.escape(ph_dt, quote=True)}">
+        </div>
+
+        <div class="field">
+          <label for="f-place">{esc(lbl_place)}</label>
+          <textarea id="f-place" rows="2" required placeholder="{html.escape(ph_place, quote=True)}"></textarea>
+        </div>
+
+        <button id="btn-submit" class="btn-submit" type="submit">{esc(btn_send)}</button>
+        <div class="note">🛡️ {esc(note_tg)}</div>
+      </form>
+    </div>
+
+    <div id="success-view">
+      <div class="ok-icon">✅</div>
+      <h2>{esc(ok_title)}</h2>
+      <p>{esc(ok_sub)}</p>
+      <button class="btn-submit" type="button" onclick="closeMiniApp()">{esc(btn_close)}</button>
+    </div>
+  </div>
+
+  <script>
+    const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+    if (tg) {{
+      tg.ready();
+      tg.expand();
+    }}
+    const BOOKING_TOKEN = {json.dumps(token)};
+
+    function toggleOther() {{
+      const sel = document.getElementById('f-biz').value;
+      const wrap = document.getElementById('other-wrap');
+      const inp = document.getElementById('f-biz-other');
+      if (sel === 'Others') {{
+        wrap.style.display = 'block';
+        inp.required = true;
+        inp.focus();
+      }} else {{
+        wrap.style.display = 'none';
+        inp.required = false;
+        inp.value = '';
+      }}
+    }}
+
+    function showErr(msg) {{
+      const box = document.getElementById('err-box');
+      box.innerText = msg;
+      box.style.display = 'block';
+    }}
+
+    function closeMiniApp() {{
+      if (tg) tg.close();
+      else window.close();
+    }}
+
+    async function submitForm(e) {{
+      e.preventDefault();
+      document.getElementById('err-box').style.display = 'none';
+      const name = document.getElementById('f-name').value.trim();
+      const title = document.getElementById('f-title').value.trim();
+      const bizSel = document.getElementById('f-biz').value;
+      const bizOther = document.getElementById('f-biz-other').value.trim();
+      const bizType = bizSel === 'Others' ? bizOther : bizSel;
+      const dateTime = document.getElementById('f-dt').value.trim();
+      const place = document.getElementById('f-place').value.trim();
+
+      if (!name || !bizType || !dateTime || !place) {{
+        showErr('Please fill in all required fields (*).');
+        return;
+      }}
+
+      const btn = document.getElementById('btn-submit');
+      btn.disabled = true;
+      const origTxt = btn.innerText;
+      btn.innerText = '⏳ Sending...';
+
+      const tgUser = (tg && tg.initDataUnsafe && tg.initDataUnsafe.user) ? tg.initDataUnsafe.user : null;
+
+      try {{
+        const res = await fetch('/api/booking-submit', {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify({{
+            token: BOOKING_TOKEN,
+            name: name,
+            title: title,
+            biz_type: bizType,
+            date_time: dateTime,
+            place: place,
+            tg_user: tgUser
+          }})
+        }});
+        const data = await res.json();
+        if (!res.ok || !data.ok) {{
+          showErr(data.detail || 'Could not submit form. Please try again.');
+          btn.disabled = false;
+          btn.innerText = origTxt;
+          return;
+        }}
+        document.getElementById('form-view').style.display = 'none';
+        document.getElementById('success-view').style.display = 'block';
+        setTimeout(() => {{ if (tg) tg.close(); }}, 1500);
+      }} catch (err) {{
+        showErr('Network error. Please try again.');
+        btn.disabled = false;
+        btn.innerText = origTxt;
+      }}
+    }}
+  </script>
+</body>
+</html>"""
 
 
 # =============================================================================
@@ -904,6 +1273,9 @@ async def handle_update(update: dict):
         cb = update["callback_query"]
         cb_id = cb["id"]
         chat_id = cb["message"]["chat"]["id"]
+        cb_from = cb.get("from", {})
+        cb_user = cb_from.get("username", "")
+        cb_name = " ".join(filter(None, [cb_from.get("first_name", ""), cb_from.get("last_name", "")])).strip()
         data = cb.get("data", "")
         lang = detect_lang(chat_id)
         await answer_callback(cb_id)
@@ -933,12 +1305,11 @@ async def handle_update(update: dict):
             txt, kb = text_partner_menu(lang)
             await send_msg(chat_id, txt, reply_markup=kb)
         elif data == "book_start":
-            await send_appointment_form(chat_id, lang)
+            await send_appointment_form(chat_id, lang, username=cb_user, tg_display_name=cb_name)
         elif data in TOPIC_MAP:
-            await send_appointment_form(chat_id, lang, topic=TOPIC_MAP[data])
-        elif data in BIZ_TYPE_MAP:
-            cur_topic = BOOKING_STATE.get(chat_id, {}).get("topic", "")
-            await send_appointment_form(chat_id, lang, topic=cur_topic, biz_type=BIZ_TYPE_MAP[data])
+            await send_appointment_form(
+                chat_id, lang, topic=TOPIC_MAP[data], username=cb_user, tg_display_name=cb_name
+            )
         elif data == "bk_cancel":
             BOOKING_STATE.pop(chat_id, None)
             msg = "Booking cancelled. Tap any button below anytime!" if lang == "en" else "បានបោះបង់ការណាត់ជួប។ បងអាចចុចប៊ូតុងខាងក្រោមបានគ្រប់ពេល!"
@@ -1030,7 +1401,7 @@ async def handle_update(update: dict):
         await send_msg(chat_id, t_out, reply_markup=kb)
         return
     if text in ("📅 Book F2F Meeting", "📅 ណាត់ជួបផ្ទាល់ (F2F)"):
-        await send_appointment_form(chat_id, lang)
+        await send_appointment_form(chat_id, lang, username=username, tg_display_name=tg_display_name)
         return
     if text in ("🎁 Promo 15-20%", "🎁 ប្រូម៉ូសិន 15-20%"):
         BOOKING_STATE.pop(chat_id, None)
@@ -1044,7 +1415,7 @@ async def handle_update(update: dict):
         lat, lon = loc.get("latitude"), loc.get("longitude")
         gmap_url = f"https://maps.google.com/?q={lat},{lon}"
         if chat_id in BOOKING_STATE:
-            await complete_appointment_form(
+            await complete_appointment_text(
                 chat_id,
                 username,
                 tg_display_name,
@@ -1063,7 +1434,7 @@ async def handle_update(update: dict):
         await send_msg(chat_id, ack)
         return
 
-    # Active 1-message Appointment Form submission (also accepts unsolicited filled forms!)
+    # Simple 1-message text booking fallback (active state OR unsolicited numbered booking text)
     looks_like_form = bool(
         text and (
             "appointment booked form" in text.lower()
@@ -1071,7 +1442,7 @@ async def handle_update(update: dict):
         )
     )
     if (chat_id in BOOKING_STATE and text) or looks_like_form:
-        await complete_appointment_form(chat_id, username, tg_display_name, lang, text)
+        await complete_appointment_text(chat_id, username, tg_display_name, lang, text)
         return
 
     # Voice note -> Gemini AI (native OGG audio understanding)
@@ -1096,7 +1467,7 @@ async def handle_update(update: dict):
 
 
 # =============================================================================
-# FASTAPI APP (WEBHOOK ON RENDER + /api/health FOR CRON-JOB.ORG)
+# FASTAPI APP (WEBHOOK + IN-TELEGRAM FILLABLE FORM + /api/health FOR CRON-JOB)
 # =============================================================================
 async def register_webhook():
     if BOT_TOKEN and PUBLIC_URL:
@@ -1124,9 +1495,73 @@ async def health():
         "gemini_configured": bool(GEMINI_API_KEY),
         "admin_configured": bool(ADMIN_CHAT_ID),
         "webhook_mode": bool(PUBLIC_URL),
+        "booking_form_enabled": PUBLIC_URL.startswith("https://"),
         "pos_demo_url": DEMO_URL,
         "four_in_one_demo_url": FOUR_IN_ONE_DEMO_URL,
     }
+
+
+@app.get("/booking-form", response_class=HTMLResponse)
+async def booking_form_page(t: str = ""):
+    info = verify_booking_token(t)
+    if not info:
+        return HTMLResponse(
+            "<html><body style='font-family:sans-serif;padding:28px;text-align:center;'>"
+            "<h3>⚠️ Form link expired</h3>"
+            "<p>Please return to Telegram and tap <b>📅 Book F2F Meeting</b> to open a fresh form.</p>"
+            "</body></html>",
+            status_code=400,
+        )
+    return HTMLResponse(render_booking_form_html(t, info))
+
+
+@app.post("/api/booking-submit")
+async def booking_form_submit(request: Request):
+    body = await request.json()
+    info = verify_booking_token(str(body.get("token") or ""))
+    if not info:
+        return JSONResponse({"ok": False, "detail": "Form session expired. Please reopen from Telegram."}, status_code=400)
+
+    name = str(body.get("name") or "").strip()
+    title = str(body.get("title") or "").strip()
+    biz_type = str(body.get("biz_type") or "").strip()
+    date_time = str(body.get("date_time") or "").strip()
+    place = str(body.get("place") or "").strip()
+
+    if not name or not biz_type or not date_time or not place:
+        return JSONResponse({"ok": False, "detail": "Please fill in Name, Biz Type, Date & Time, and Place."}, status_code=400)
+
+    chat_id = int(info["cid"])
+    username = info.get("u", "")
+    tg_display_name = info.get("dn", "")
+    tg_user = body.get("tg_user") or {}
+    if isinstance(tg_user, dict):
+        if tg_user.get("username"):
+            username = str(tg_user["username"]).strip()
+        dn_parts = [str(tg_user.get("first_name") or "").strip(), str(tg_user.get("last_name") or "").strip()]
+        dn_live = " ".join(p for p in dn_parts if p)
+        if dn_live:
+            tg_display_name = dn_live
+
+    parsed = {
+        "full_name": name,
+        "title": title,
+        "topic": info.get("t", "Face-to-Face Meeting"),
+        "business_type": biz_type,
+        "preferred_time": date_time,
+        "location": place,
+        "phone": "",
+        "notes": f"Name: {name}, Title: {title} | Biz: {biz_type} | Time: {date_time} | Place: {place}",
+    }
+    lead_id = await finalize_appointment(
+        chat_id=chat_id,
+        username=username,
+        tg_display_name=tg_display_name,
+        lang=info.get("l", "km"),
+        parsed=parsed,
+        source_label="Fillable Form",
+    )
+    return {"ok": True, "lead_id": lead_id}
 
 
 @app.post("/webhook/{secret}")
