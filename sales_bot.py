@@ -1,5 +1,6 @@
 import os
 import re
+import html
 import json
 import time
 import base64
@@ -32,8 +33,8 @@ FOUR_IN_ONE_DEMO_URL = os.getenv(
 FOUR_IN_ONE_ESHOP_URL = f"{FOUR_IN_ONE_DEMO_URL}/shop"
 FOUR_IN_ONE_POS_URL = f"{FOUR_IN_ONE_DEMO_URL}/pos"
 FOUR_IN_ONE_ACCT_URL = f"{FOUR_IN_ONE_DEMO_URL}/accounting"
-FOUR_IN_ONE_POS_PIN = os.getenv("FOUR_IN_ONE_POS_PIN", "8888").strip()
 FOUR_IN_ONE_ACCT_PIN = os.getenv("FOUR_IN_ONE_ACCT_PIN", "5678").strip()
+FOUR_IN_ONE_POS_PIN = os.getenv("FOUR_IN_ONE_POS_PIN", "8888").strip()
 
 PUBLIC_URL = (os.getenv("PUBLIC_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "apsara_sales_hook_2026").strip()
@@ -54,7 +55,7 @@ You are the Apsara Business Assistant — a polite, trustworthy, concise B2B sal
 - Always reply in the user's language (natural, respectful Khmer using "បង/ខ្ញុំ" or clear English). Understand both voice notes and text.
 - Keep replies concise (3–5 short bullet points max). Never dump long essays.
 - ANTI-SCAM / LINK-SENSITIVITY RULE: Never push external web links in your first reply. Explain clearly inside Telegram first. Only share a Live Demo URL when the user explicitly asks to try it online, and always reassure them: "This is a view-only demo — it never asks for your Telegram login, OTP, or bank password." Always offer a live face-to-face demo on our laptop in Phnom Penh as a zero-link alternative.
-- If the user wants to book a meeting or talk to the founder, tell them they can tap the "📅 Book Meeting" button or simply share their name, topic, preferred time, Phnom Penh location, and phone number.
+- If the user wants to book a meeting or talk to the founder, tell them they can tap the "📅 Book F2F Meeting" button to fill out our quick 4-line Appointment Form (Name & Title, Biz Type, Date & Time, Place/Google Map — no phone number needed since we connect via Telegram).
 
 OUR OFFERS & PROMOTIONS:
 * LIMITED-TIME PROMO: 20% OFF if confirmed within this week (7 days), or 15% OFF if confirmed within this month!
@@ -78,7 +79,7 @@ OUR OFFERS & PROMOTIONS:
      * Standard Setup: $149 (Promo: $119.20 this week / $126.65 this month) + $19–$29/mo hosting & AI maintenance.
    - 4-in-1 Safe View-Only Live Demo (ONLY share if explicitly requested; auto-fits phone, iPad, and PC):
      * E-Shop Storefront (no PIN): {FOUR_IN_ONE_ESHOP_URL}
-     * Multi-Branch Mart POS (Manager PIN: {FOUR_IN_ONE_POS_PIN}): {FOUR_IN_ONE_POS_URL}
+     * Multi-Branch Mart POS (System PIN: {FOUR_IN_ONE_ACCT_PIN}; Manager Mode PIN: {FOUR_IN_ONE_POS_PIN}): {FOUR_IN_ONE_POS_URL}
      * HQ Accounting & Reports (Accountant PIN: {FOUR_IN_ONE_ACCT_PIN}): {FOUR_IN_ONE_ACCT_URL}
 
 3. Product Partner Program (Retail & Wholesale Distribution on Our 4-in-1 Platform)
@@ -105,7 +106,9 @@ def init_db():
             created_kh TEXT,
             chat_id TEXT,
             tg_username TEXT,
+            tg_display_name TEXT,
             full_name TEXT,
+            title TEXT,
             topic TEXT,
             business_type TEXT,
             preferred_time TEXT,
@@ -114,22 +117,33 @@ def init_db():
             notes TEXT
         )
     """)
+    # Safe schema migration for existing sales_bot_leads.db files
+    existing_cols = {row[1] for row in conn.execute("PRAGMA table_info(leads)").fetchall()}
+    for col in ("tg_display_name", "title"):
+        if col not in existing_cols:
+            conn.execute(f"ALTER TABLE leads ADD COLUMN {col} TEXT DEFAULT ''")
     conn.commit()
     conn.close()
 
 
-def save_lead(chat_id: int, username: str, data: dict) -> int:
+def save_lead(chat_id: int, username: str, tg_display_name: str, data: dict) -> int:
     now_kh = datetime.now(KH_TZ).strftime("%d/%m/%Y %I:%M %p")
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute("""
-        INSERT INTO leads (created_kh, chat_id, tg_username, full_name, topic, business_type, preferred_time, location, phone, notes)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO leads (
+            created_kh, chat_id, tg_username, tg_display_name,
+            full_name, title, topic, business_type, preferred_time,
+            location, phone, notes
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
         now_kh,
         str(chat_id),
         username or "",
+        tg_display_name or "",
         data.get("full_name", ""),
+        data.get("title", ""),
         data.get("topic", ""),
         data.get("business_type", ""),
         data.get("preferred_time", ""),
@@ -152,9 +166,9 @@ def get_recent_leads(limit: int = 15) -> list[dict]:
 
 
 # In-memory session state per chat_id
-USER_LANG: dict[int, str] = {}     # 'km' or 'en'
-USER_HISTORY: dict[int, list] = {} # rolling last 10 turns for Gemini
-BOOKING_STATE: dict[int, dict] = {} # active multi-step meeting booking
+USER_LANG: dict[int, str] = {}      # 'km' or 'en'
+USER_HISTORY: dict[int, list] = {}  # rolling last 10 turns for Gemini
+BOOKING_STATE: dict[int, dict] = {} # active 1-message appointment form
 
 
 def detect_lang(chat_id: int, text: str = "") -> str:
@@ -165,6 +179,10 @@ def detect_lang(chat_id: int, text: str = "") -> str:
         return USER_LANG[chat_id]
     USER_LANG[chat_id] = "km"  # Default Khmer+English friendly in Cambodia
     return "km"
+
+
+def esc(s: str) -> str:
+    return html.escape(str(s or ""), quote=False)
 
 
 # =============================================================================
@@ -461,13 +479,13 @@ def text_4in1_safe_demo(lang: str) -> tuple[str, dict]:
             "• Auto-fits Smartphone, iPad, and Computer directly in Chrome/Safari (no download)\n\n"
             "🔑 <b>Explore All 3 Connected Live Portals:</b>\n"
             "• <b>1. E-Shop Mini-App:</b> Browse &amp; test ordering (no PIN needed)\n"
-            f"• <b>2. Multi-Branch Mart POS:</b> Manager PIN <code>{FOUR_IN_ONE_POS_PIN}</code>\n"
+            f"• <b>2. Multi-Branch Mart POS:</b> System PIN <code>{FOUR_IN_ONE_ACCT_PIN}</code> (Manager Mode: <code>{FOUR_IN_ONE_POS_PIN}</code>)\n"
             f"• <b>3. HQ Accounting, Reports &amp; A4 Forms:</b> Accountant PIN <code>{FOUR_IN_ONE_ACCT_PIN}</code>\n\n"
             "👉 Prefer zero links? Tap below and I will demonstrate live on my laptop anywhere in Phnom Penh."
         )
         kb = {"inline_keyboard": [
             [{"text": "🛍️ 1. Open E-Shop Demo (No PIN)", "url": FOUR_IN_ONE_ESHOP_URL}],
-            [{"text": f"🛒 2. Open Multi-Branch POS (PIN: {FOUR_IN_ONE_POS_PIN})", "url": FOUR_IN_ONE_POS_URL}],
+            [{"text": f"🛒 2. Open Multi-Branch POS (PIN: {FOUR_IN_ONE_ACCT_PIN})", "url": FOUR_IN_ONE_POS_URL}],
             [{"text": f"💼 3. Open HQ Accounting (PIN: {FOUR_IN_ONE_ACCT_PIN})", "url": FOUR_IN_ONE_ACCT_URL}],
             [{"text": "📅 Book Live In-Person Demo Instead", "callback_data": "book_topic_4in1"}],
             [{"text": "⬅️ Back to 4-in-1 Menu", "callback_data": "menu_4in1"}],
@@ -482,13 +500,13 @@ def text_4in1_safe_demo(lang: str) -> tuple[str, dict]:
         "• ដំណើរការស្អាតលើទូរស័ព្ទ iPad និងកុំព្យូទ័រផ្ទាល់តាម Chrome/Safari\n\n"
         "🔑 <b>សាកល្បងមើលផ្នែកទាំង ៣ ដែលភ្ជាប់គ្នាផ្ទាល់៖</b>\n"
         "• <b>១. ហាងអនឡាញ E-Shop៖</b> បើកមើល និងសាកបញ្ជាទិញបានភ្លាមៗ (មិនបាច់វាយកូដ)\n"
-        f"• <b>២. POS សាខាម៉ាត (Multi-Branch)៖</b> លេខកូដ Manager PIN <code>{FOUR_IN_ONE_POS_PIN}</code>\n"
+        f"• <b>២. POS សាខាម៉ាត (Multi-Branch)៖</b> លេខកូដចូល <code>{FOUR_IN_ONE_ACCT_PIN}</code> (Manager Mode: <code>{FOUR_IN_ONE_POS_PIN}</code>)\n"
         f"• <b>៣. គណនេយ្យ HQ, របាយការណ៍ &amp; ទម្រង់ A4៖</b> លេខកូដ Accountant PIN <code>{FOUR_IN_ONE_ACCT_PIN}</code>\n\n"
         "👉 ប្រសិនបើបងមិនចង់ចុចលីង បងអាចណាត់ជួបដើម្បីមើលផ្ទាល់លើ Laptop នៅភ្នំពេញបានភ្លាមៗ!"
     )
     kb = {"inline_keyboard": [
         [{"text": "🛍️ ១. បើកមើល E-Shop (មិនបាច់វាយកូដ)", "url": FOUR_IN_ONE_ESHOP_URL}],
-        [{"text": f"🛒 ២. បើកមើល POS សាខាម៉ាត (PIN: {FOUR_IN_ONE_POS_PIN})", "url": FOUR_IN_ONE_POS_URL}],
+        [{"text": f"🛒 ២. បើកមើល POS សាខាម៉ាត (PIN: {FOUR_IN_ONE_ACCT_PIN})", "url": FOUR_IN_ONE_POS_URL}],
         [{"text": f"💼 ៣. បើកមើលគណនេយ្យ HQ (PIN: {FOUR_IN_ONE_ACCT_PIN})", "url": FOUR_IN_ONE_ACCT_URL}],
         [{"text": "📅 ណាត់ជួបមើលផ្ទាល់ជំនួសវិញ", "callback_data": "book_topic_4in1"}],
         [{"text": "⬅️ ត្រឡប់ទៅម៉ឺនុយ 4-in-1", "callback_data": "menu_4in1"}],
@@ -559,7 +577,7 @@ def text_promo_card(lang: str) -> tuple[str, dict]:
 
 
 # =============================================================================
-# STEP-BY-STEP FACE-TO-FACE MEETING BOOKING FLOW
+# 1-MESSAGE APPOINTMENT BOOKED FORM (REPLACES 6-STEP FLOW, AUTO-CAPTURES TELEGRAM)
 # =============================================================================
 TOPIC_MAP = {
     "book_topic_pos": "POS Offline & Mini Accounting",
@@ -569,126 +587,244 @@ TOPIC_MAP = {
     "book_topic_partner": "Product Partner (Retail & Wholesale)",
 }
 
+BIZ_TYPE_MAP = {
+    "bk_biz_retails": "Retails",
+    "bk_biz_wholesales": "Wholesales",
+    "bk_biz_manufacture": "Manufacture",
+    "bk_biz_others": "Others",
+}
 
-async def start_booking(chat_id: int, lang: str, preset_topic: str = ""):
-    BOOKING_STATE[chat_id] = {"step": "name" if preset_topic else "topic", "topic": preset_topic}
-    if not preset_topic:
-        kb = {"inline_keyboard": [
-            [{"text": "💻 POS Offline (Full / POS+Inv)", "callback_data": "bk_t_pos"}],
-            [{"text": "🎁 POS Offline — Free 30-Day Trial", "callback_data": "bk_t_trial"}],
-            [{"text": "🚀 Complete 4-in-1 System", "callback_data": "bk_t_4in1"}],
-            [{"text": "🤖 Standalone 24/7 AI Chat Assistant", "callback_data": "bk_t_ai"}],
-            [{"text": "🤝 Product Partner (Retail / Wholesale)", "callback_data": "bk_t_partner"}],
-            [{"text": "❌ Cancel / បោះបង់", "callback_data": "bk_cancel"}],
-        ]}
+
+def build_appointment_template(lang: str, biz_type: str = "") -> str:
+    if biz_type == "Others":
+        biz_val = ""
+    elif biz_type:
+        biz_val = biz_type
+    else:
+        biz_val = "Retails / Wholesales / Manufacture / Others"
+
+    if lang == "en":
+        return (
+            "Appointment Booked Form:\n"
+            "=====================\n"
+            "1. Name: , Title: \n"
+            f"2. Biz Type: {biz_val}\n"
+            "3. Date & time: \n"
+            "4. Place (address or Google map): \n"
+            "======================"
+        )
+    return (
+        "Appointment Booked Form:\n"
+        "=====================\n"
+        "1. Name (ឈ្មោះ): , Title (តួនាទី): \n"
+        f"2. Biz Type (ប្រភេទអាជីវកម្ម): {biz_val}\n"
+        "3. Date & time (ថ្ងៃ និងម៉ោង): \n"
+        "4. Place (អាសយដ្ឋាន ឬ Google Map): \n"
+        "======================"
+    )
+
+
+def booking_form_keyboard(lang: str, selected_biz: str = "") -> dict:
+    def lbl(icon: str, name: str, km_hint: str = "") -> str:
+        check = "✅ " if selected_biz == name else f"{icon} "
+        if lang == "km" and km_hint:
+            return f"{check}{name} ({km_hint})"
+        return f"{check}{name}"
+
+    return {"inline_keyboard": [
+        [
+            {"text": lbl("🛒", "Retails", "លក់រាយ"), "callback_data": "bk_biz_retails"},
+            {"text": lbl("📦", "Wholesales", "លក់ដុំ"), "callback_data": "bk_biz_wholesales"},
+        ],
+        [
+            {"text": lbl("🏭", "Manufacture", "ផលិតកម្ម"), "callback_data": "bk_biz_manufacture"},
+            {"text": lbl("✏️", "Others", "ផ្សេងៗ"), "callback_data": "bk_biz_others"},
+        ],
+        [{"text": "❌ Cancel / បោះបង់", "callback_data": "bk_cancel"}],
+    ]}
+
+
+async def send_appointment_form(chat_id: int, lang: str, topic: str = "", biz_type: str = ""):
+    BOOKING_STATE[chat_id] = {
+        "mode": "form",
+        "topic": topic or "Face-to-Face Meeting",
+        "biz_type": biz_type,
+    }
+    tpl = build_appointment_template(lang, biz_type=biz_type)
+    topic_line_en = f"📌 <b>Topic:</b> {esc(topic)}\n" if topic else ""
+    topic_line_km = f"📌 <b>ប្រធានបទ៖</b> {esc(topic)}\n" if topic else ""
+
+    if lang == "en":
+        if biz_type == "Others":
+            hint = "✅ Selected <b>Others</b> — tap the form below to copy, type your Biz Type &amp; details, and send in <b>1 message</b>:"
+        elif biz_type:
+            hint = f"✅ Selected <b>{esc(biz_type)}</b> — tap the form below to copy, fill in the blanks, and send in <b>1 message</b>:"
+        else:
+            hint = "Tap a <b>Biz Type</b> below to pre-fill (optional), then <b>tap the form box to copy</b>, fill in your details, and send back in <b>1 single message</b>:"
         msg = (
             "📅 <b>Book a Face-to-Face Meeting (Phnom Penh)</b>\n"
-            "Our founder is based in <b>Toul Kork</b> and flexible anywhere in Phnom Penh.\n\n"
-            "<b>Step 1/6:</b> Which topic would you like to discuss?"
-            if lang == "en" else
-            "📅 <b>ណាត់ជួបពិភាក្សាផ្ទាល់នៅភ្នំពេញ</b>\n"
-            "ស្ថាបនិកយើងនៅតំបន់ <b>ទួលគោក</b> និងអាចជួបបានគ្រប់ទីតាំងក្នុងភ្នំពេញ។\n\n"
-            "<b>ជំហាន ១/៦៖</b> តើបងចាប់អារម្មណ៍ប្រធានបទណាមួយ?"
+            f"{topic_line_en}"
+            f"{hint}\n\n"
+            f"<pre>{esc(tpl)}</pre>\n\n"
+            "💡 <i>No phone number needed — we connect directly via your Telegram! You may also paste a Google Maps link or send a Location pin.</i>"
         )
-        await send_msg(chat_id, msg, reply_markup=kb)
     else:
-        await prompt_booking_step(chat_id, lang)
+        if biz_type == "Others":
+            hint = "✅ បានជ្រើស <b>Others (ផ្សេងៗ)</b> — ចុចលើប្រអប់ខាងក្រោមដើម្បី Copy រួចវាយប្រភេទអាជីវកម្ម និងព័ត៌មានផ្ញើមកក្នុង <b>១ សារ</b>៖"
+        elif biz_type:
+            hint = f"✅ បានជ្រើស <b>{esc(biz_type)}</b> — ចុចលើប្រអប់ខាងក្រោមដើម្បី Copy បំពេញព័ត៌មាន រួចផ្ញើមកក្នុង <b>១ សារ</b>៖"
+        else:
+            hint = "ចុចជ្រើស <b>ប្រភេទអាជីវកម្ម</b> ខាងក្រោម (ឬ <b>ចុចលើប្រអប់ទម្រង់ដើម្បី Copy</b>) បំពេញព័ត៌មាន រួចផ្ញើមកវិញក្នុង <b>១ សារតែប៉ុណ្ណោះ</b>៖"
+        msg = (
+            "📅 <b>ណាត់ជួបពិភាក្សាផ្ទាល់នៅភ្នំពេញ</b>\n"
+            f"{topic_line_km}"
+            f"{hint}\n\n"
+            f"<pre>{esc(tpl)}</pre>\n\n"
+            "💡 <i>មិនបាច់បញ្ចូលលេខទូរស័ព្ទទេ ប្រព័ន្ធភ្ជាប់តាម Telegram របស់បងផ្ទាល់! បងអាចដាក់លីង Google Map ឬផ្ញើទីតាំង (Location Pin) ក៏បាន។</i>"
+        )
+    await send_msg(chat_id, msg, reply_markup=booking_form_keyboard(lang, selected_biz=biz_type))
 
 
-async def prompt_booking_step(chat_id: int, lang: str):
-    st = BOOKING_STATE.get(chat_id)
-    if not st:
-        return
-    step = st["step"]
-    cancel_kb = {"inline_keyboard": [[{"text": "❌ Cancel / បោះបង់", "callback_data": "bk_cancel"}]]}
+def parse_appointment_form(raw_text: str, preset_biz: str = "", fallback_name: str = "") -> dict:
+    """Flexibly parses the 4-line Appointment Booked Form (English, Khmer, or free text)."""
+    name = ""
+    title = ""
+    biz_type = ""
+    date_time = ""
+    place = ""
 
-    if step == "name":
-        msg = (
-            f"✅ Topic: <b>{st['topic']}</b>\n\n"
-            "<b>Step 2/6:</b> Please type your <b>Full Name &amp; Shop/Brand Name</b> (e.g., Sokha — Sokha Mini Mart):"
-            if lang == "en" else
-            f"✅ ប្រធានបទ៖ <b>{st['topic']}</b>\n\n"
-            "<b>ជំហាន ២/៦៖</b> សូមវាយ <b>ឈ្មោះរបស់បង និងឈ្មោះហាង/ក្រុមហ៊ុន</b> (ឧ. សុខា — ម៉ាតសុខា)៖"
-        )
-        await send_msg(chat_id, msg, reply_markup=cancel_kb)
-    elif step == "business_type":
-        msg = (
-            "<b>Step 3/6:</b> What <b>type of business or products</b> do you sell? (e.g., Minimart, Supplements, Cosmetics, Wholesale Food):"
-            if lang == "en" else
-            "<b>ជំហាន ៣/៦៖</b> តើបងលក់ <b>ផលិតផល ឬប្រភេទអាជីវកម្ម</b> អ្វីដែរ? (ឧ. ម៉ាត, អាហារបំប៉ន, គ្រឿងសម្អាង, លក់ដុំ)៖"
-        )
-        await send_msg(chat_id, msg, reply_markup=cancel_kb)
-    elif step == "preferred_time":
-        msg = (
-            "<b>Step 4/6:</b> What <b>Date &amp; Time</b> works best for you? (e.g., Tomorrow 2:00 PM or Saturday morning):"
-            if lang == "en" else
-            "<b>ជំហាន ៤/៦៖</b> តើបងងាយស្រួលជួប <b>ថ្ងៃ និងម៉ោងណា</b>? (ឧ. ស្អែកម៉ោង ២ រសៀល ឬថ្ងៃសៅរ៍ពេលព្រឹក)៖"
-        )
-        await send_msg(chat_id, msg, reply_markup=cancel_kb)
-    elif step == "location":
-        kb = {"inline_keyboard": [
-            [{"text": "📍 Toul Kork / TK Avenue Café", "callback_data": "bk_loc_tk"}],
-            [{"text": "🏪 At My Shop / Office (Type Address)", "callback_data": "bk_loc_shop"}],
-            [{"text": "❌ Cancel / បោះបង់", "callback_data": "bk_cancel"}],
-        ]}
-        msg = (
-            "<b>Step 5/6:</b> Where in <b>Phnom Penh</b> would you like to meet? Tap a quick choice or type your shop/café location:"
-            if lang == "en" else
-            "<b>ជំហាន ៥/៦៖</b> តើបងចង់ជួបនៅ <b>ទីតាំងណា</b> ក្នុងភ្នំពេញ? (ជ្រើសខាងក្រោម ឬវាយអាសយដ្ឋានហាង/ហាងកាហ្វេ)៖"
-        )
-        await send_msg(chat_id, msg, reply_markup=kb)
-    elif step == "phone":
-        msg = (
-            "<b>Step 6/6:</b> Finally, please share your <b>Phone Number / Telegram</b> so our founder can confirm:"
-            if lang == "en" else
-            "<b>ជំហាន ៦/៦៖</b> ចុងក្រោយ សូមផ្តល់ <b>លេខទូរស័ព្ទ ឬ Telegram</b> ដើម្បីឱ្យខាងយើងទាក់ទងបញ្ជាក់ជូនបង៖"
-        )
-        await send_msg(chat_id, msg, reply_markup=cancel_kb)
+    def clean_val(val: str) -> str:
+        val = val.strip().strip(",").strip()
+        if val.lower() in ("retails / wholesales / manufacture / others", "select: retails, wholesales, manufacture or others (type in)"):
+            return ""
+        return val
+
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line or set(line) <= {"=", "-", "_", "━"}:
+            continue
+        low = line.lower()
+        if low.startswith("appointment booked form") or low.startswith("ទម្រង់ណាត់ជួប"):
+            continue
+
+        # Line 1: Name & Title
+        m1 = re.match(r"^(?:1\s*[.:៖)]?\s*)?(?:name(?:\s*\([^)]*\))?|ឈ្មោះ)\s*[:៖]\s*(.*)$", line, re.IGNORECASE)
+        if m1:
+            rest = m1.group(1).strip()
+            tm = re.split(r"(?:,\s*|\s+)(?:title(?:\s*\([^)]*\))?|តួនាទី)\s*[:៖]\s*", rest, maxsplit=1, flags=re.IGNORECASE)
+            if len(tm) == 2:
+                name = clean_val(tm[0])
+                title = clean_val(tm[1])
+            else:
+                name = clean_val(rest)
+            continue
+
+        # Line 2: Biz Type
+        m2 = re.match(r"^(?:2\s*[.:៖)]?\s*)?(?:biz\s*type(?:\s*\([^)]*\))?|business\s*type|ប្រភេទអាជីវកម្ម)\s*[:៖]\s*(.*)$", line, re.IGNORECASE)
+        if m2:
+            biz_type = clean_val(m2.group(1))
+            continue
+
+        # Line 3: Date & time
+        m3 = re.match(r"^(?:3\s*[.:៖)]?\s*)?(?:date\s*(?:&|and)?\s*time(?:\s*\([^)]*\))?|ថ្ងៃ(?:\s*និងម៉ោង)?)\s*[:៖]\s*(.*)$", line, re.IGNORECASE)
+        if m3:
+            date_time = clean_val(m3.group(1))
+            continue
+
+        # Line 4: Place
+        m4 = re.match(r"^(?:4\s*[.:៖)]?\s*)?(?:place(?:\s*\([^)]*\))?|location|address|ទីតាំង|អាសយដ្ឋាន)\s*[:៖]\s*(.*)$", line, re.IGNORECASE)
+        if m4:
+            place = clean_val(m4.group(1))
+            continue
+
+        # Fallback for numbered lines without labels (e.g., "1. Sokha, Owner")
+        m_num = re.match(r"^([1-4])\s*[.:៖)]\s*(.+)$", line)
+        if m_num:
+            idx, val = m_num.group(1), clean_val(m_num.group(2))
+            if idx == "1" and not name:
+                name = val
+            elif idx == "2" and not biz_type:
+                biz_type = val
+            elif idx == "3" and not date_time:
+                date_time = val
+            elif idx == "4" and not place:
+                place = val
+
+    if not biz_type and preset_biz and preset_biz != "Others":
+        biz_type = preset_biz
+
+    # If the user typed free text without template labels, store cleanly instead of dropping info
+    if not any([name, date_time, place]):
+        name = fallback_name or "Prospect"
+        place = raw_text.strip()
+
+    return {
+        "full_name": name or fallback_name or "Prospect",
+        "title": title,
+        "business_type": biz_type or "Not specified",
+        "preferred_time": date_time or "To be confirmed",
+        "location": place or "To be confirmed",
+        "notes": raw_text.strip(),
+    }
 
 
-async def finish_booking(chat_id: int, username: str, lang: str):
-    st = BOOKING_STATE.pop(chat_id, None)
-    if not st:
-        return
-    lead_id = save_lead(chat_id, username, st)
+async def complete_appointment_form(
+    chat_id: int,
+    username: str,
+    tg_display_name: str,
+    lang: str,
+    raw_text: str,
+):
+    st = BOOKING_STATE.pop(chat_id, {})
+    parsed = parse_appointment_form(
+        raw_text,
+        preset_biz=st.get("biz_type", ""),
+        fallback_name=tg_display_name,
+    )
+    parsed["topic"] = st.get("topic") or "Face-to-Face Meeting"
+    parsed["phone"] = ""
+    lead_id = save_lead(chat_id, username, tg_display_name, parsed)
+
+    name_title = f"{parsed['full_name']} ({parsed['title']})" if parsed["title"] else parsed["full_name"]
 
     if lang == "en":
         confirm_txt = (
-            f"🎉 <b>Meeting Request Confirmed (#{lead_id})!</b>\n\n"
-            f"• <b>Name / Shop:</b> {st.get('full_name')}\n"
-            f"• <b>Topic:</b> {st.get('topic')}\n"
-            f"• <b>Business / Products:</b> {st.get('business_type')}\n"
-            f"• <b>Date &amp; Time:</b> {st.get('preferred_time')}\n"
-            f"• <b>Location:</b> {st.get('location')}\n"
-            f"• <b>Phone:</b> {st.get('phone')}\n\n"
-            "🙏 Thank you! Our founder will message or call you shortly to confirm our meeting."
+            f"🎉 <b>Appointment Request Received (#{lead_id})!</b>\n\n"
+            f"• <b>Topic:</b> {esc(parsed['topic'])}\n"
+            f"• <b>1. Name &amp; Title:</b> {esc(name_title)}\n"
+            f"• <b>2. Biz Type:</b> {esc(parsed['business_type'])}\n"
+            f"• <b>3. Date &amp; Time:</b> {esc(parsed['preferred_time'])}\n"
+            f"• <b>4. Place:</b> {esc(parsed['location'])}\n\n"
+            "🙏 Thank you! Our founder has received your booking and will message you directly on Telegram shortly to confirm."
         )
     else:
         confirm_txt = (
-            f"🎉 <b>ទទួលបានការណាត់ជួបរបស់បងហើយ (#{lead_id})!</b>\n\n"
-            f"• <b>ឈ្មោះ / ហាង៖</b> {st.get('full_name')}\n"
-            f"• <b>ប្រធានបទ៖</b> {st.get('topic')}\n"
-            f"• <b>ប្រភេទទំនិញ/អាជីវកម្ម៖</b> {st.get('business_type')}\n"
-            f"• <b>ថ្ងៃ និងម៉ោង៖</b> {st.get('preferred_time')}\n"
-            f"• <b>ទីតាំង៖</b> {st.get('location')}\n"
-            f"• <b>លេខទូរស័ព្ទ៖</b> {st.get('phone')}\n\n"
-            "🙏 សូមអរគុណបង! ស្ថាបនិករបស់យើងនឹងទាក់ទងបញ្ជាក់ជូនបងឆាប់ៗនេះ។"
+            f"🎉 <b>ទទួលបានទម្រង់ណាត់ជួបរបស់បងហើយ (#{lead_id})!</b>\n\n"
+            f"• <b>ប្រធានបទ៖</b> {esc(parsed['topic'])}\n"
+            f"• <b>១. ឈ្មោះ និងតួនាទី៖</b> {esc(name_title)}\n"
+            f"• <b>២. ប្រភេទអាជីវកម្ម៖</b> {esc(parsed['business_type'])}\n"
+            f"• <b>៣. ថ្ងៃ និងម៉ោង៖</b> {esc(parsed['preferred_time'])}\n"
+            f"• <b>៤. ទីតាំង៖</b> {esc(parsed['location'])}\n\n"
+            "🙏 សូមអរគុណបង! ស្ថាបនិករបស់យើងបានទទួលការណាត់ជួប ហើយនឹងទាក់ទងបញ្ជាក់ជូនបងតាម Telegram ឆាប់ៗនេះ។"
         )
     await send_msg(chat_id, confirm_txt, reply_markup=main_reply_keyboard(lang))
 
-    # Instant Alert to Founder's Personal Telegram
+    # Instant Alert to Founder's Personal Telegram (with auto-captured Telegram profile + /reply helper)
     if ADMIN_CHAT_ID:
-        u_tag = f"@{username}" if username else f"Chat ID: {chat_id}"
+        profile_label = esc(tg_display_name or f"User {chat_id}")
+        tg_link = f'<a href="tg://user?id={chat_id}">{profile_label}</a>'
+        u_line = f"@{esc(username)} | {tg_link}" if username else f"{tg_link} (No @username)"
         alert_txt = (
-            f"🔔 <b>NEW F2F MEETING / LEAD (#{lead_id})</b>\n"
+            f"🔔 <b>NEW APPOINTMENT BOOKED (#{lead_id})</b>\n"
             f"━━━━━━━━━━━━━━━━━━\n"
-            f"👤 <b>Name/Shop:</b> {st.get('full_name')}\n"
-            f"📌 <b>Topic:</b> {st.get('topic')}\n"
-            f"🏪 <b>Business:</b> {st.get('business_type')}\n"
-            f"🕒 <b>Time:</b> {st.get('preferred_time')}\n"
-            f"📍 <b>Location:</b> {st.get('location')}\n"
-            f"📞 <b>Phone:</b> {st.get('phone')}\n"
-            f"💬 <b>Telegram:</b> {u_tag}"
+            f"📌 <b>Topic:</b> {esc(parsed['topic'])}\n"
+            f"👤 <b>1. Name &amp; Title:</b> {esc(name_title)}\n"
+            f"🏪 <b>2. Biz Type:</b> {esc(parsed['business_type'])}\n"
+            f"🕒 <b>3. Date &amp; Time:</b> {esc(parsed['preferred_time'])}\n"
+            f"📍 <b>4. Place:</b> {esc(parsed['location'])}\n"
+            f"💬 <b>Telegram:</b> {u_line}\n"
+            f"🆔 <b>Chat ID:</b> <code>{chat_id}</code>\n"
+            f"↩️ <i>Reply via bot:</i> <code>/reply {chat_id} Hello! I confirm our meeting...</code>"
         )
         await send_msg(ADMIN_CHAT_ID, alert_txt)
 
@@ -760,7 +896,7 @@ async def ask_gemini(chat_id: int, user_text: str = "", audio_bytes: Optional[by
 
 
 # =============================================================================
-# UPDATE ROUTER (HANDLES MESSAGES, VOICE NOTES, AND BUTTON CALLBACKS)
+# UPDATE ROUTER (HANDLES MESSAGES, VOICE NOTES, LOCATIONS, AND BUTTON CALLBACKS)
 # =============================================================================
 async def handle_update(update: dict):
     # 1. Inline button callbacks
@@ -797,39 +933,26 @@ async def handle_update(update: dict):
             txt, kb = text_partner_menu(lang)
             await send_msg(chat_id, txt, reply_markup=kb)
         elif data == "book_start":
-            await start_booking(chat_id, lang)
+            await send_appointment_form(chat_id, lang)
         elif data in TOPIC_MAP:
-            await start_booking(chat_id, lang, preset_topic=TOPIC_MAP[data])
-        elif data.startswith("bk_t_"):
-            t_key = "book_topic_" + data.replace("bk_t_", "")
-            if chat_id in BOOKING_STATE:
-                BOOKING_STATE[chat_id]["topic"] = TOPIC_MAP.get(t_key, data)
-                BOOKING_STATE[chat_id]["step"] = "name"
-                await prompt_booking_step(chat_id, lang)
-        elif data == "bk_loc_tk":
-            if chat_id in BOOKING_STATE:
-                BOOKING_STATE[chat_id]["location"] = "Toul Kork / TK Avenue Café"
-                BOOKING_STATE[chat_id]["step"] = "phone"
-                await prompt_booking_step(chat_id, lang)
-        elif data == "bk_loc_shop":
-            msg = (
-                "📍 Please type your shop/office name & area in Phnom Penh:"
-                if lang == "en" else
-                "📍 សូមវាយអាសយដ្ឋាន ឬឈ្មោះហាង/ការិយាល័យរបស់បងនៅភ្នំពេញ៖"
-            )
-            await send_msg(chat_id, msg)
+            await send_appointment_form(chat_id, lang, topic=TOPIC_MAP[data])
+        elif data in BIZ_TYPE_MAP:
+            cur_topic = BOOKING_STATE.get(chat_id, {}).get("topic", "")
+            await send_appointment_form(chat_id, lang, topic=cur_topic, biz_type=BIZ_TYPE_MAP[data])
         elif data == "bk_cancel":
             BOOKING_STATE.pop(chat_id, None)
             msg = "Booking cancelled. Tap any button below anytime!" if lang == "en" else "បានបោះបង់ការណាត់ជួប។ បងអាចចុចប៊ូតុងខាងក្រោមបានគ្រប់ពេល!"
             await send_msg(chat_id, msg, reply_markup=main_reply_keyboard(lang))
         return
 
-    # 2. Normal messages & voice notes
+    # 2. Normal messages, locations & voice notes
     msg = update.get("message")
     if not msg:
         return
     chat_id = msg["chat"]["id"]
-    username = msg.get("from", {}).get("username", "")
+    sender = msg.get("from", {})
+    username = sender.get("username", "")
+    tg_display_name = " ".join(filter(None, [sender.get("first_name", ""), sender.get("last_name", "")])).strip()
     text = (msg.get("text") or "").strip()
     lang = detect_lang(chat_id, text)
 
@@ -841,6 +964,22 @@ async def handle_update(update: dict):
         )
         return
 
+    if text.startswith("/reply "):
+        if not ADMIN_CHAT_ID or str(chat_id) != str(ADMIN_CHAT_ID):
+            await send_msg(chat_id, "🔒 Admin only command.")
+            return
+        parts = text.split(None, 2)
+        if len(parts) < 3 or not parts[1].lstrip("-").isdigit():
+            await send_msg(chat_id, "Usage: <code>/reply &lt;chat_id&gt; Your message here</code>")
+            return
+        target_id, reply_body = int(parts[1]), parts[2].strip()
+        res = await send_msg(target_id, f"💬 <b>Message from Apsara Founder:</b>\n{esc(reply_body)}")
+        if res is None or res.get("ok", True):
+            await send_msg(chat_id, f"✅ Sent reply to <code>{target_id}</code>.")
+        else:
+            await send_msg(chat_id, f"⚠️ Could not deliver reply to <code>{target_id}</code>.")
+        return
+
     if text == "/leads":
         if ADMIN_CHAT_ID and str(chat_id) != str(ADMIN_CHAT_ID):
             await send_msg(chat_id, "🔒 Admin only command.")
@@ -849,13 +988,15 @@ async def handle_update(update: dict):
         if not rows:
             await send_msg(chat_id, "📭 No booked meetings yet.")
             return
-        lines = ["📋 <b>Recent Booked Meetings &amp; Leads:</b>\n"]
+        lines = ["📋 <b>Recent Booked Appointments &amp; Leads:</b>\n"]
         for r in rows:
+            nm = f"{r['full_name']} ({r['title']})" if r.get("title") else r["full_name"]
+            tg_label = f"@{esc(r['tg_username'])}" if r.get("tg_username") else esc(r.get("tg_display_name") or f"ID {r['chat_id']}")
             lines.append(
-                f"<b>#{r['id']}</b> ({r['created_kh']})\n"
-                f"• {r['full_name']} — <i>{r['topic']}</i>\n"
-                f"• {r['business_type']} | {r['preferred_time']} | {r['location']}\n"
-                f"• 📞 {r['phone']} {('@' + r['tg_username']) if r['tg_username'] else ''}\n"
+                f"<b>#{r['id']}</b> ({esc(r['created_kh'])})\n"
+                f"• {esc(nm)} — <i>{esc(r['topic'])}</i>\n"
+                f"• {esc(r['business_type'])} | {esc(r['preferred_time'])} | {esc(r['location'])}\n"
+                f"• 💬 <a href=\"tg://user?id={esc(r['chat_id'])}\">{tg_label}</a> (<code>{esc(r['chat_id'])}</code>)\n"
             )
         await send_msg(chat_id, "\n".join(lines))
         return
@@ -889,38 +1030,48 @@ async def handle_update(update: dict):
         await send_msg(chat_id, t_out, reply_markup=kb)
         return
     if text in ("📅 Book F2F Meeting", "📅 ណាត់ជួបផ្ទាល់ (F2F)"):
-        await start_booking(chat_id, lang)
+        await send_appointment_form(chat_id, lang)
         return
     if text in ("🎁 Promo 15-20%", "🎁 ប្រូម៉ូសិន 15-20%"):
+        BOOKING_STATE.pop(chat_id, None)
         t_out, kb = text_promo_card(lang)
         await send_msg(chat_id, t_out, reply_markup=kb)
         return
 
-    # Active multi-step meeting booking handler
-    if chat_id in BOOKING_STATE and text:
-        st = BOOKING_STATE[chat_id]
-        step = st["step"]
-        if step == "name":
-            st["full_name"] = text
-            st["step"] = "business_type"
-            await prompt_booking_step(chat_id, lang)
-        elif step == "business_type":
-            st["business_type"] = text
-            st["step"] = "preferred_time"
-            await prompt_booking_step(chat_id, lang)
-        elif step == "preferred_time":
-            st["preferred_time"] = text
-            st["step"] = "location"
-            await prompt_booking_step(chat_id, lang)
-        elif step == "location":
-            st["location"] = text
-            st["step"] = "phone"
-            await prompt_booking_step(chat_id, lang)
-        elif step == "phone":
-            st["phone"] = text
-            await finish_booking(chat_id, username, lang)
-        else:
-            await prompt_booking_step(chat_id, lang)
+    # Handle shared Telegram Location pin while booking (or anytime)
+    loc = msg.get("location")
+    if loc:
+        lat, lon = loc.get("latitude"), loc.get("longitude")
+        gmap_url = f"https://maps.google.com/?q={lat},{lon}"
+        if chat_id in BOOKING_STATE:
+            await complete_appointment_form(
+                chat_id,
+                username,
+                tg_display_name,
+                lang,
+                f"1. Name: {tg_display_name or 'Prospect'}\n4. Place: {gmap_url}",
+            )
+            return
+        if ADMIN_CHAT_ID:
+            u_lbl = f"@{esc(username)}" if username else esc(tg_display_name or str(chat_id))
+            await send_msg(ADMIN_CHAT_ID, f"📍 <b>Location Pin from {u_lbl}</b> (<code>{chat_id}</code>):\n{gmap_url}")
+        ack = (
+            "📍 Location pin received and forwarded to our founder!"
+            if lang == "en" else
+            "📍 ទទួលបានទីតាំង (Location Pin) របស់បង និងបានផ្ញើជូនស្ថាបនិករួចរាល់ហើយ!"
+        )
+        await send_msg(chat_id, ack)
+        return
+
+    # Active 1-message Appointment Form submission (also accepts unsolicited filled forms!)
+    looks_like_form = bool(
+        text and (
+            "appointment booked form" in text.lower()
+            or (re.search(r"(?m)^1\s*[.:៖)]", text) and re.search(r"(?m)^3\s*[.:៖)]", text))
+        )
+    )
+    if (chat_id in BOOKING_STATE and text) or looks_like_form:
+        await complete_appointment_form(chat_id, username, tg_display_name, lang, text)
         return
 
     # Voice note -> Gemini AI (native OGG audio understanding)
