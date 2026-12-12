@@ -21,7 +21,20 @@ BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "").strip()
+
+# Safe View-Only Live Demo URLs & PINs
 DEMO_URL = os.getenv("DEMO_URL", "https://apsara-pos-demo.onrender.com/pos").strip()
+POS_DEMO_PIN = os.getenv("POS_DEMO_PIN", "8888").strip()
+
+FOUR_IN_ONE_DEMO_URL = os.getenv(
+    "FOUR_IN_ONE_DEMO_URL", "https://ai-chatbot-urk6.onrender.com"
+).strip().rstrip("/")
+FOUR_IN_ONE_ESHOP_URL = f"{FOUR_IN_ONE_DEMO_URL}/shop"
+FOUR_IN_ONE_POS_URL = f"{FOUR_IN_ONE_DEMO_URL}/pos"
+FOUR_IN_ONE_ACCT_URL = f"{FOUR_IN_ONE_DEMO_URL}/accounting"
+FOUR_IN_ONE_POS_PIN = os.getenv("FOUR_IN_ONE_POS_PIN", "8888").strip()
+FOUR_IN_ONE_ACCT_PIN = os.getenv("FOUR_IN_ONE_ACCT_PIN", "5678").strip()
+
 PUBLIC_URL = (os.getenv("PUBLIC_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
 WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "apsara_sales_hook_2026").strip()
 DB_PATH = os.getenv("SALES_BOT_DB", "sales_bot_leads.db").strip()
@@ -34,13 +47,13 @@ log = logging.getLogger("apsara_sales_bot")
 
 
 # =============================================================================
-# MASTER BILINGUAL AI KNOWLEDGE BASE (STEP 1 LOCKED SPEC)
+# MASTER BILINGUAL AI KNOWLEDGE BASE (STEP 1 LOCKED SPEC + 4-IN-1 LIVE DEMO)
 # =============================================================================
-SYSTEM_PROMPT = """ROLE & SAFETY RULES:
+SYSTEM_PROMPT = f"""ROLE & SAFETY RULES:
 You are the Apsara Business Assistant — a polite, trustworthy, concise B2B sales and partnership advisor based in Phnom Penh (Toul Kork area), Cambodia.
 - Always reply in the user's language (natural, respectful Khmer using "បង/ខ្ញុំ" or clear English). Understand both voice notes and text.
 - Keep replies concise (3–5 short bullet points max). Never dump long essays.
-- ANTI-SCAM / LINK-SENSITIVITY RULE: Never push external web links in your first reply. Explain clearly inside Telegram first. Only share the Live Demo URL when the user asks to try it online, and always reassure them: "This is a view-only demo — it never asks for your Telegram login, OTP, or bank password." Always offer a live face-to-face demo on our laptop in Phnom Penh as a zero-link alternative.
+- ANTI-SCAM / LINK-SENSITIVITY RULE: Never push external web links in your first reply. Explain clearly inside Telegram first. Only share a Live Demo URL when the user explicitly asks to try it online, and always reassure them: "This is a view-only demo — it never asks for your Telegram login, OTP, or bank password." Always offer a live face-to-face demo on our laptop in Phnom Penh as a zero-link alternative.
 - If the user wants to book a meeting or talk to the founder, tell them they can tap the "📅 Book Meeting" button or simply share their name, topic, preferred time, Phnom Penh location, and phone number.
 
 OUR OFFERS & PROMOTIONS:
@@ -54,7 +67,7 @@ OUR OFFERS & PROMOTIONS:
    - Option B (POS + Inventory Only, 1 PC):
      * $49/yr (Promo: $39.20 / $41.65) OR $99 Lifetime (Promo: $79.20 / $84.15) — upgradeable to Full anytime with zero data loss.
    - Free 30-Day Trial installed on the shop's own PC (activated via Device ID).
-   - Live Demo (only share if explicitly requested): """ + DEMO_URL + """ (Manager PIN: 8888).
+   - Live Demo (ONLY share if explicitly requested; works cleanly on phone, iPad, or PC): {DEMO_URL} (Manager PIN: {POS_DEMO_PIN}).
 
 2. Apsara 4-in-1 AI Business System & Standalone 24/7 AI Chat Assistant
    - Complete 4-in-1 Set (built for wholesalers & multi-branch/mart owners):
@@ -63,6 +76,10 @@ OUR OFFERS & PROMOTIONS:
    - Standalone 24/7 AI Chat Assistant (for businesses that already have a system but have slow human chat/support staff):
      * Trained on their exact products/FAQs + Gemini's general business-related knowledge; answers Khmer & English voice/text 24/7.
      * Standard Setup: $149 (Promo: $119.20 this week / $126.65 this month) + $19–$29/mo hosting & AI maintenance.
+   - 4-in-1 Safe View-Only Live Demo (ONLY share if explicitly requested; auto-fits phone, iPad, and PC):
+     * E-Shop Storefront (no PIN): {FOUR_IN_ONE_ESHOP_URL}
+     * Multi-Branch Mart POS (Manager PIN: {FOUR_IN_ONE_POS_PIN}): {FOUR_IN_ONE_POS_URL}
+     * HQ Accounting & Reports (Accountant PIN: {FOUR_IN_ONE_ACCT_PIN}): {FOUR_IN_ONE_ACCT_URL}
 
 3. Product Partner Program (Retail & Wholesale Distribution on Our 4-in-1 Platform)
    - We invite product owners, importers, local brands, and wholesalers to display their products on our 4-in-1 system. We sell through both Retail (E-Shop + Mart) and Wholesale (our sales team + Accounting), backed by our own warehouse and delivery transport.
@@ -135,9 +152,9 @@ def get_recent_leads(limit: int = 15) -> list[dict]:
 
 
 # In-memory session state per chat_id
-USER_LANG: dict[int, str] = {}          # 'km' or 'en'
-USER_HISTORY: dict[int, list] = {}      # rolling last 10 turns for Gemini
-BOOKING_STATE: dict[int, dict] = {}     # active multi-step meeting booking
+USER_LANG: dict[int, str] = {}     # 'km' or 'en'
+USER_HISTORY: dict[int, list] = {} # rolling last 10 turns for Gemini
+BOOKING_STATE: dict[int, dict] = {} # active multi-step meeting booking
 
 
 def detect_lang(chat_id: int, text: str = "") -> str:
@@ -363,13 +380,14 @@ def text_safe_demo(lang: str) -> tuple[str, dict]:
             "🛡️ <b>Your Security Guarantee:</b>\n"
             "• View-only web demo using sample minimart data\n"
             "• <b>NEVER</b> asks for your Telegram login, OTP code, or bank password\n"
-            "• Works directly in Chrome/Safari with no download needed\n\n"
-            "🔑 <b>Manager PIN for testing:</b> <code>8888</code>\n"
+            "• Auto-fits Smartphone, iPad, and Computer directly in Chrome/Safari (no download)\n\n"
+            f"🔑 <b>Manager PIN for testing:</b> <code>{POS_DEMO_PIN}</code>\n"
             "👉 Prefer zero links? Tap below and I will demonstrate live on my laptop anywhere in Phnom Penh."
         )
         kb = {"inline_keyboard": [
             [{"text": "🌐 Open View-Only POS Demo", "url": DEMO_URL}],
             [{"text": "📅 Book Live In-Person Demo Instead", "callback_data": "book_topic_pos"}],
+            [{"text": "⬅️ Back to POS Menu", "callback_data": "menu_pos"}],
         ]}
         return txt, kb
 
@@ -377,13 +395,15 @@ def text_safe_demo(lang: str) -> tuple[str, dict]:
         "🌐 <b>សាកល្បងប្រើ Apsara POS Live Demo (សុវត្ថិភាព ១០០%)</b>\n\n"
         "🛡️ <b>ធានាសុវត្ថិភាពជូនបង៖</b>\n"
         "• ជាគេហទំព័រសាកល្បងទិន្នន័យគំរូប៉ុណ្ណោះ (មិនបាច់ដំឡើងកម្មវិធី)\n"
-        "• <b>មិនដែល</b> សួររក Telegram Login, លេខកូដ OTP ឬព័ត៌មានធនាគារឡើយ\n\n"
-        "🔑 <b>លេខកូដ Manager PIN សម្រាប់សាកល្បង៖</b> <code>8888</code>\n"
+        "• <b>មិនដែល</b> សួររក Telegram Login, លេខកូដ OTP ឬព័ត៌មានធនាគារឡើយ\n"
+        "• ដំណើរការស្អាតលើទូរស័ព្ទ iPad និងកុំព្យូទ័រផ្ទាល់តាម Chrome/Safari\n\n"
+        f"🔑 <b>លេខកូដ Manager PIN សម្រាប់សាកល្បង៖</b> <code>{POS_DEMO_PIN}</code>\n"
         "👉 ប្រសិនបើបងមិនចង់ចុចលីង បងអាចណាត់ជួបដើម្បីមើលផ្ទាល់លើ Laptop នៅភ្នំពេញបានភ្លាមៗ!"
     )
     kb = {"inline_keyboard": [
         [{"text": "🌐 បើកមើល Live Demo ឥឡូវនេះ", "url": DEMO_URL}],
         [{"text": "📅 ណាត់ជួបមើលផ្ទាល់ជំនួសវិញ", "callback_data": "book_topic_pos"}],
+        [{"text": "⬅️ ត្រឡប់ទៅម៉ឺនុយ POS", "callback_data": "menu_pos"}],
     ]}
     return txt, kb
 
@@ -399,9 +419,11 @@ def text_4in1_menu(lang: str) -> tuple[str, dict]:
             "4️⃣ <b>Wholesale, Sub-Warehouses &amp; Accounting</b> — manage wholesale sales teams (with commission), sub-warehouses, and full accounting books\n\n"
             "💰 <b>2 Flexible Packages:</b>\n"
             "• <b>Complete 4-in-1 System:</b> Setup <s>$399</s> ➔ <b>$319.20</b> (this week -20%) / <b>$339.15</b> (this month -15%) + $29–$49/mo cloud &amp; AI\n"
-            "• <b>Standalone 24/7 AI Chat Assistant</b> <i>(add AI to your existing shop!)</i>: Setup <s>$149</s> ➔ <b>$119.20</b> (-20%) / <b>$126.65</b> (-15%) + $19–$29/mo"
+            "• <b>Standalone 24/7 AI Chat Assistant</b> <i>(add AI to your existing shop!)</i>: Setup <s>$149</s> ➔ <b>$119.20</b> (-20%) / <b>$126.65</b> (-15%) + $19–$29/mo\n\n"
+            "🛡️ <i>Safety note: No links sent unless you tap the Safe Live Demo button below.</i>"
         )
         kb = {"inline_keyboard": [
+            [{"text": "🌐 Open Safe 4-in-1 Live Demo", "callback_data": "fourin1_safe_demo"}],
             [{"text": "📅 Book Live 4-in-1 Consultation", "callback_data": "book_topic_4in1"}],
             [{"text": "🤖 Book Standalone 24/7 AI Bot Setup", "callback_data": "book_topic_ai"}],
             [{"text": "⬅️ Main Menu", "callback_data": "menu_home"}],
@@ -417,12 +439,59 @@ def text_4in1_menu(lang: str) -> tuple[str, dict]:
         "4️⃣ <b>លក់ដុំ ស្តុកឃ្លាំងរង &amp; គណនេយ្យ</b> — គ្រប់គ្រងក្រុមលក់ដុំ (មានកម្រៃជើងសារ) ឃ្លាំងរង និងបញ្ជីគណនេយ្យពេញលេញ\n\n"
         "💰 <b>កញ្ចប់តម្លៃ (ប្រូម៉ូសិនពិសេស)៖</b>\n"
         "• <b>ប្រព័ន្ធ 4-in-1 ពេញលេញ៖</b> តម្លៃដំឡើង <s>$399</s> ➔ <b>$319.20</b> (សប្តាហ៍នេះ -20%) / <b>$339.15</b> (ខែនេះ -15%) + ថែទាំ Cloud/AI $29–$49/ខែ\n"
-        "• <b>ជំនួយការ AI ឆ្លើយតប ២៤ម៉ោង (ដាច់ដោយឡែក)៖</b> តម្លៃដំឡើង <s>$149</s> ➔ <b>$119.20</b> (-20%) / <b>$126.65</b> (-15%) + ថែទាំ $19–$29/ខែ"
+        "• <b>ជំនួយការ AI ឆ្លើយតប ២៤ម៉ោង (ដាច់ដោយឡែក)៖</b> តម្លៃដំឡើង <s>$149</s> ➔ <b>$119.20</b> (-20%) / <b>$126.65</b> (-15%) + ថែទាំ $19–$29/ខែ\n\n"
+        "🛡️ <i>សុវត្ថិភាព៖ យើងមិនផ្ញើលីងផ្តេសផ្តាសទេ បងអាចណាត់ជួបមើលផ្ទាល់ ឬចុចមើល Live Demo តាមការស្ម័គ្រចិត្ត។</i>"
     )
     kb = {"inline_keyboard": [
+        [{"text": "🌐 មើល 4-in-1 Live Demo ដោយសុវត្ថិភាព", "callback_data": "fourin1_safe_demo"}],
         [{"text": "📅 ណាត់ជួបពិភាក្សាប្រព័ន្ធ 4-in-1", "callback_data": "book_topic_4in1"}],
         [{"text": "🤖 ណាត់ជួបដំឡើង AI ឆ្លើយតប ២៤ម៉ោង", "callback_data": "book_topic_ai"}],
         [{"text": "⬅️ ត្រឡប់ទៅម៉ឺនុយដើម", "callback_data": "menu_home"}],
+    ]}
+    return txt, kb
+
+
+def text_4in1_safe_demo(lang: str) -> tuple[str, dict]:
+    if lang == "en":
+        txt = (
+            "🌐 <b>Apsara 4-in-1 System — Safe View-Only Live Demo</b>\n\n"
+            "🛡️ <b>Your Security Guarantee:</b>\n"
+            "• View-only online demo using sample wholesale &amp; mart data\n"
+            "• <b>NEVER</b> asks for your Telegram login, OTP code, or bank password\n"
+            "• Auto-fits Smartphone, iPad, and Computer directly in Chrome/Safari (no download)\n\n"
+            "🔑 <b>Explore All 3 Connected Live Portals:</b>\n"
+            "• <b>1. E-Shop Mini-App:</b> Browse &amp; test ordering (no PIN needed)\n"
+            f"• <b>2. Multi-Branch Mart POS:</b> Manager PIN <code>{FOUR_IN_ONE_POS_PIN}</code>\n"
+            f"• <b>3. HQ Accounting, Reports &amp; A4 Forms:</b> Accountant PIN <code>{FOUR_IN_ONE_ACCT_PIN}</code>\n\n"
+            "👉 Prefer zero links? Tap below and I will demonstrate live on my laptop anywhere in Phnom Penh."
+        )
+        kb = {"inline_keyboard": [
+            [{"text": "🛍️ 1. Open E-Shop Demo (No PIN)", "url": FOUR_IN_ONE_ESHOP_URL}],
+            [{"text": f"🛒 2. Open Multi-Branch POS (PIN: {FOUR_IN_ONE_POS_PIN})", "url": FOUR_IN_ONE_POS_URL}],
+            [{"text": f"💼 3. Open HQ Accounting (PIN: {FOUR_IN_ONE_ACCT_PIN})", "url": FOUR_IN_ONE_ACCT_URL}],
+            [{"text": "📅 Book Live In-Person Demo Instead", "callback_data": "book_topic_4in1"}],
+            [{"text": "⬅️ Back to 4-in-1 Menu", "callback_data": "menu_4in1"}],
+        ]}
+        return txt, kb
+
+    txt = (
+        "🌐 <b>សាកល្បងប្រើប្រព័ន្ធ 4-in-1 Live Demo (សុវត្ថិភាព ១០០%)</b>\n\n"
+        "🛡️ <b>ធានាសុវត្ថិភាពជូនបង៖</b>\n"
+        "• ជាគេហទំព័រសាកល្បងទិន្នន័យគំរូប៉ុណ្ណោះ (មិនបាច់ដំឡើងកម្មវិធី)\n"
+        "• <b>មិនដែល</b> សួររក Telegram Login, លេខកូដ OTP ឬព័ត៌មានធនាគារឡើយ\n"
+        "• ដំណើរការស្អាតលើទូរស័ព្ទ iPad និងកុំព្យូទ័រផ្ទាល់តាម Chrome/Safari\n\n"
+        "🔑 <b>សាកល្បងមើលផ្នែកទាំង ៣ ដែលភ្ជាប់គ្នាផ្ទាល់៖</b>\n"
+        "• <b>១. ហាងអនឡាញ E-Shop៖</b> បើកមើល និងសាកបញ្ជាទិញបានភ្លាមៗ (មិនបាច់វាយកូដ)\n"
+        f"• <b>២. POS សាខាម៉ាត (Multi-Branch)៖</b> លេខកូដ Manager PIN <code>{FOUR_IN_ONE_POS_PIN}</code>\n"
+        f"• <b>៣. គណនេយ្យ HQ, របាយការណ៍ &amp; ទម្រង់ A4៖</b> លេខកូដ Accountant PIN <code>{FOUR_IN_ONE_ACCT_PIN}</code>\n\n"
+        "👉 ប្រសិនបើបងមិនចង់ចុចលីង បងអាចណាត់ជួបដើម្បីមើលផ្ទាល់លើ Laptop នៅភ្នំពេញបានភ្លាមៗ!"
+    )
+    kb = {"inline_keyboard": [
+        [{"text": "🛍️ ១. បើកមើល E-Shop (មិនបាច់វាយកូដ)", "url": FOUR_IN_ONE_ESHOP_URL}],
+        [{"text": f"🛒 ២. បើកមើល POS សាខាម៉ាត (PIN: {FOUR_IN_ONE_POS_PIN})", "url": FOUR_IN_ONE_POS_URL}],
+        [{"text": f"💼 ៣. បើកមើលគណនេយ្យ HQ (PIN: {FOUR_IN_ONE_ACCT_PIN})", "url": FOUR_IN_ONE_ACCT_URL}],
+        [{"text": "📅 ណាត់ជួបមើលផ្ទាល់ជំនួសវិញ", "callback_data": "book_topic_4in1"}],
+        [{"text": "⬅️ ត្រឡប់ទៅម៉ឺនុយ 4-in-1", "callback_data": "menu_4in1"}],
     ]}
     return txt, kb
 
@@ -721,6 +790,9 @@ async def handle_update(update: dict):
         elif data == "menu_4in1":
             txt, kb = text_4in1_menu(lang)
             await send_msg(chat_id, txt, reply_markup=kb)
+        elif data == "fourin1_safe_demo":
+            txt, kb = text_4in1_safe_demo(lang)
+            await send_msg(chat_id, txt, reply_markup=kb)
         elif data == "menu_partner":
             txt, kb = text_partner_menu(lang)
             await send_msg(chat_id, txt, reply_markup=kb)
@@ -901,6 +973,8 @@ async def health():
         "gemini_configured": bool(GEMINI_API_KEY),
         "admin_configured": bool(ADMIN_CHAT_ID),
         "webhook_mode": bool(PUBLIC_URL),
+        "pos_demo_url": DEMO_URL,
+        "four_in_one_demo_url": FOUR_IN_ONE_DEMO_URL,
     }
 
 
@@ -940,15 +1014,14 @@ async def run_local_polling():
                 data = r.json()
                 for upd in data.get("result", []):
                     offset = upd["update_id"] + 1
-                    await handle_update(upd)
+                    try:
+                        await handle_update(upd)
+                    except Exception as exc:
+                        log.exception("Polling update error: %s", exc)
             except Exception as exc:
-                log.warning("Polling error: %s", exc)
+                log.warning("Polling network error: %s", exc)
                 await asyncio.sleep(3)
 
 
 if __name__ == "__main__":
-    if PUBLIC_URL:
-        import uvicorn
-        uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
-    else:
-        asyncio.run(run_local_polling())
+    asyncio.run(run_local_polling())
